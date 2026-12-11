@@ -1,0 +1,66 @@
+name: "SynthVisa AI marking check"
+description: "Check that images carry machine-readable AI marking (C2PA Content Credentials) before you ship them"
+author: "SynthVisa"
+branding:
+  icon: "check-circle"
+  color: "blue"
+inputs:
+  path:
+    description: "Folder of images to check (recursive)"
+    required: true
+  detect:
+    description: "Also check for the SynthVisa invisible watermark (sends images to https://api.synthvisa.com; nothing is stored)"
+    required: false
+    default: "false"
+  fail-on-unmarked:
+    description: "Fail the job when any image is not marked or has invalid Content Credentials"
+    required: false
+    default: "true"
+  version:
+    description: "Checker version from npm"
+    required: false
+    default: "0.2.0"
+outputs:
+  marked:
+    description: "Number of marked images"
+    value: ${{ steps.check.outputs.marked }}
+  not-marked:
+    description: "Number of images without AI marking"
+    value: ${{ steps.check.outputs.not_marked }}
+  invalid:
+    description: "Number of images with invalid or unreadable Content Credentials"
+    value: ${{ steps.check.outputs.invalid }}
+runs:
+  using: "composite"
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+    - id: check
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_DETECT: ${{ inputs.detect }}
+        INPUT_FAIL: ${{ inputs.fail-on-unmarked }}
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -uo pipefail
+        args=(--dir "$INPUT_PATH" --json)
+        if [ "$INPUT_DETECT" = "true" ]; then args+=(--detect); fi
+        npx --yes "@synthvisa/check@${INPUT_VERSION}" "${args[@]}" > "$RUNNER_TEMP/marking.json"
+        code=$?
+        if [ "$code" -eq 2 ]; then echo "::error::No images found in $INPUT_PATH"; exit 2; fi
+        node -e '
+          const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+          const fs = require("fs");
+          const s = r.summary;
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `marked=${s.marked}\nnot_marked=${s.notMarked}\ninvalid=${s.invalid}\n`);
+          const rows = r.results.filter((x) => x.status !== "unsupported")
+            .map((x) => `| \`${x.file.replace(/[|`]/g, "")}\` | ${x.status} |`).join("\n");
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+            `### AI marking check\n\n${s.marked} of ${s.images} images marked, ${s.notMarked} not marked, ${s.invalid} invalid.\n\n| File | Status |\n|---|---|\n${rows}\n\n_Technical indicators only, not legal advice._\n`);
+          for (const x of r.results) if (["unmarked","credentials-no-ai","invalid","unreadable"].includes(x.status))
+            console.log(`::warning file=${require("path").join(process.env.INPUT_PATH, x.file)}::${x.status}`);
+        ' "$RUNNER_TEMP/marking.json"
+        if [ "$code" -ne 0 ] && [ "$INPUT_FAIL" = "true" ]; then exit 1; fi
+        exit 0
